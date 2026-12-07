@@ -61,18 +61,24 @@ TAILLE_MORCEAU = 4000
 # --------------------------------------------------------------------------
 # 1. Transcription
 # --------------------------------------------------------------------------
-def lire_audio(audio: Path):
-    """Décode l'audio en 16 kHz mono avec ffmpeg (plus fiable que PyAV)."""
+def chemin_ffmpeg() -> str:
     import shutil
-    import subprocess
-
-    import numpy as np
 
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         # ffmpeg fourni par le paquet pip imageio-ffmpeg (aucune installation système)
         import imageio_ffmpeg
         ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    return ffmpeg
+
+
+def lire_audio(audio: Path):
+    """Décode l'audio en 16 kHz mono avec ffmpeg (plus fiable que PyAV)."""
+    import subprocess
+
+    import numpy as np
+
+    ffmpeg = chemin_ffmpeg()
     brut = subprocess.run(
         [ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(audio),
          "-f", "s16le", "-ac", "1", "-ar", "16000", "-"],
@@ -618,6 +624,63 @@ async def un_morceau(morceau: str, voix: str, vitesse: str) -> bytes:
     return await asyncio.wait_for(generer(), timeout=120)
 
 
+# Voix Piper : lues sur le serveur lui-même, sans service en ligne. Pour le russe,
+# la voix Microsoft échoue sans cesse (2 h pour une prêche, dont la moitié lue par
+# une voix de secours anglaise) ; Piper « Ruslan » lit une prêche en 1 à 2 minutes.
+VOIX_PIPER = {"ru": "ru/ru_RU/ruslan/medium/ru_RU-ruslan-medium"}
+PIPER_SOURCE = "https://huggingface.co/rhasspy/piper-voices/resolve/main/"
+
+
+def lire_avec_piper(texte: str, langue: str, sortie: Path):
+    """Lit le texte avec Piper (installé et téléchargé au premier usage)."""
+    import subprocess
+
+    import requests
+
+    piper = Path(sys.executable).with_name("piper")
+    if not piper.exists():
+        print("      Installation de Piper…")
+        subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "piper-tts"], check=True)
+    modele = VOIX_PIPER[langue]
+    dossier = Path.home() / ".cache" / "piper"
+    dossier.mkdir(parents=True, exist_ok=True)
+    onnx = dossier / (Path(modele).name + ".onnx")
+    for f, ext in ((onnx, ".onnx"), (onnx.with_suffix(".onnx.json"), ".onnx.json")):
+        if not f.exists():
+            r = requests.get(PIPER_SOURCE + modele + ext, timeout=300)
+            r.raise_for_status()
+            f.write_bytes(r.content)
+    print(f"[3/3] Voix Piper {Path(modele).name}…")
+    wav = sortie.with_suffix(".wav")
+    # Une phrase par ligne : Piper marque une pause entre les lignes.
+    lignes = "\n".join(decouper(preparer_pour_voix(texte, langue), 400))
+    subprocess.run([str(piper), "-m", str(onnx), "-f", str(wav)], input=lignes.encode("utf-8"),
+                   check=True, capture_output=True)
+    partiel = sortie.with_name(sortie.name + ".partiel")
+    subprocess.run([chemin_ffmpeg(), "-nostdin", "-loglevel", "error", "-y", "-i", str(wav),
+                    "-ac", "1", "-b:a", "32k", "-f", "mp3", str(partiel)], check=True)
+    wav.unlink(missing_ok=True)
+    partiel.replace(sortie)
+
+
+def compresser_mp3(fichier: Path):
+    """Rend le MP3 traduit plus léger (32 kb/s mono : largement assez pour une voix)."""
+    import subprocess
+
+    tmp = fichier.with_name(fichier.name + ".compresse")
+    try:
+        subprocess.run([chemin_ffmpeg(), "-nostdin", "-loglevel", "error", "-y", "-i", str(fichier),
+                        "-ac", "1", "-b:a", "32k", "-f", "mp3", str(tmp)], check=True)
+        if 0 < tmp.stat().st_size < fichier.stat().st_size:
+            avant = fichier.stat().st_size
+            tmp.replace(fichier)
+            print(f"      Compressé : {avant / 1e6:.1f} Mo → {fichier.stat().st_size / 1e6:.1f} Mo")
+    except Exception as e:
+        print(f"      (compression impossible : {e})")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 async def lire_a_voix_haute(texte: str, langue: str, preferee: str, sortie: Path, vitesse: str):
     """Lit le texte morceau par morceau et concatène les MP3 (même format).
 
@@ -767,9 +830,18 @@ def main() -> int:
             if fichier_mp3.exists() and fichier_mp3.stat().st_size > 0:
                 print(f"[3/3] Audio déjà fait : {fichier_mp3}")
                 continue
-            asyncio.run(lire_a_voix_haute(
-                traduction, langue, voix.get(langue, LANGUES[langue][2]),
-                fichier_mp3, args.vitesse))
+            fait = False
+            if langue in VOIX_PIPER and langue not in voix:
+                try:
+                    lire_avec_piper(traduction, langue, fichier_mp3)
+                    fait = True
+                except Exception as e:
+                    print(f"      Piper indisponible ({str(e)[:120]}) : voix Microsoft à la place.")
+            if not fait:
+                asyncio.run(lire_a_voix_haute(
+                    traduction, langue, voix.get(langue, LANGUES[langue][2]),
+                    fichier_mp3, args.vitesse))
+                compresser_mp3(fichier_mp3)
             print(f"      → {fichier_mp3}")
         except Exception as e:
             print(f"\n!!! Échec pour le {nom} : {e}")

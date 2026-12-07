@@ -110,6 +110,14 @@
   .panel-tete { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); }
   .panel-tete h2 { margin: 0; font-size: 14px; font-weight: 600; }
   .compte { font-family: var(--font-mono); font-size: 12px; color: var(--muted); }
+  .repliable { cursor: pointer; user-select: none; align-items: center; }
+  .repliable:hover { background: var(--surface-2); }
+  .repliable:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .tete-droite { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); }
+  .chevron-repli { transition: transform .15s; }
+  .repliable { border-radius: var(--radius) var(--radius) 0 0; }
+  .repliable[aria-expanded="false"] { border-bottom: none; border-radius: var(--radius); }
+  .repliable[aria-expanded="false"] .chevron-repli { transform: rotate(-90deg); }
   .panel-corps { padding: 20px; display: grid; gap: 20px; }
 
   /* Boutons et champs */
@@ -423,7 +431,7 @@
 
       <!-- Bibliothèque -->
       <section class="panel" aria-labelledby="t-lib">
-        <div class="panel-tete"><h2 id="t-lib" data-i18n="traduites">Prêches traduites</h2><span id="lib-count" class="compte"></span></div>
+        <div class="panel-tete repliable" data-repli="library" role="button" tabindex="0" aria-expanded="true" aria-controls="library"><h2 id="t-lib" data-i18n="traduites">Prêches traduites</h2><span class="tete-droite"><span id="lib-count" class="compte"></span><svg class="chevron-repli" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span></div>
         <div id="library"><div class="vide">Connecte-toi dans les réglages pour voir tes prêches.</div></div>
       </section>
     </div>
@@ -467,7 +475,7 @@
 
       <!-- Fichiers compressés -->
       <section class="panel" aria-labelledby="t-comp-lib">
-        <div class="panel-tete"><h2 id="t-comp-lib" data-i18n="compresses">Fichiers compressés</h2><span id="comp-count" class="compte"></span></div>
+        <div class="panel-tete repliable" data-repli="compresses" role="button" tabindex="0" aria-expanded="true" aria-controls="compresses"><h2 id="t-comp-lib" data-i18n="compresses">Fichiers compressés</h2><span class="tete-droite"><span id="comp-count" class="compte"></span><svg class="chevron-repli" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span></div>
         <div id="compresses"></div>
       </section>
     </div>
@@ -1034,7 +1042,7 @@ const NOMS_LANGUES = { Chinois: 'zh', Espagnol: 'es', Russe: 'ru', Hindi: 'hi', 
 const NOM_TACHE = Object.fromEntries(Object.entries(NOMS_LANGUES).map(([n, c]) => [c, n]));
 const nomTache = (code) => NOM_TACHE[code] || `Langue ${code}`;
 const MIN_PAR_MIN_DEFAUT = {
-  Transcription: 0.47, autre: 0.2, Chinois: 0.15, Espagnol: 0.15, Russe: 0.2, Hindi: 0.35, Anglais: 0.15, 'Français': 0.15,
+  Transcription: 0.47, autre: 0.2, Chinois: 0.15, Espagnol: 0.15, Russe: 0.15, Hindi: 0.35, Anglais: 0.15, 'Français': 0.15,
   'Transcription, traduction et voix': 2.4, // ancienne version du workflow, en une seule étape
 };
 const PREPARATION_MIN = 3, DEMARRAGE_LANGUE_MIN = 2, ENREGISTREMENT_MIN = 1.5, DUREE_PAR_DEFAUT_MIN = 40;
@@ -1073,6 +1081,8 @@ async function calibrer(runs) {
       if (!audio) continue;
       const { jobs: js } = await gh(repo(`/actions/runs/${run.id}/jobs`));
       for (const job of js) {
+        // Le russe a changé de voix (Piper) le 7 décembre 2026 : les durées d'avant ne comptent plus.
+        if (job.name === 'Russe' && new Date(run.created_at) < new Date('2026-12-07T12:00:00Z')) continue;
         if (job.name in NOMS_LANGUES && job.conclusion === 'success') {
           noter(job.name, minutes(job.started_at, job.completed_at) - DEMARRAGE_LANGUE_MIN, audio);
         }
@@ -1084,7 +1094,7 @@ async function calibrer(runs) {
       }
     }
     for (const [nom, l] of Object.entries(mesures)) {
-      minParMin[nom] = Math.min(MIN_PAR_MIN_DEFAUT[nom] * 4, Math.max(MIN_PAR_MIN_DEFAUT[nom] / 4, mediane(l)));
+      minParMin[nom] = Math.min(MIN_PAR_MIN_DEFAUT[nom] * 8, Math.max(MIN_PAR_MIN_DEFAUT[nom] / 4, mediane(l)));
     }
   } catch (e) { console.warn(e); }
 }
@@ -1107,7 +1117,10 @@ function etatDe(items, attendu) {
   const commence = vrais.filter((e) => e.started_at && !['queued', 'pending', 'waiting'].includes(e.status));
   if (!commence.length) return { etat: 'attente', p: 0, reste: attendu };
   const ecoule = (Date.now() - Math.min(...commence.map((e) => new Date(e.started_at)))) / 60000;
-  return { etat: 'encours', p: Math.min(0.95, ecoule / attendu), reste: Math.max(attendu - ecoule, attendu * 0.05) };
+  if (ecoule < attendu * 0.9) return { etat: 'encours', p: ecoule / attendu, reste: attendu - ecoule };
+  // Plus long que prévu : on ne promet plus « 4 min » indéfiniment, l'estimation suit le temps réel.
+  const reste = Math.max(attendu * 0.1, ecoule * 0.25);
+  return { etat: 'encours', p: Math.min(0.95, ecoule / (ecoule + reste)), reste };
 }
 
 // Regroupe les tâches GitHub en étapes lisibles. Les langues tournent en parallèle :
@@ -1370,13 +1383,16 @@ $('#library').addEventListener('toggle', (e) => {
 const cacheAudio = new Map();
 const nomsOrigine = new Map();
 
+// Retire toutes les extensions audio en fin de nom (« Prêche.mp3.mpeg » -> « Prêche »).
+const sansExtension = (nom) => nom.replace(/(\.(mp3|mpeg|mpg|mpga|mp2|mp4|m4a|wav|ogg|aac|flac))+$/i, '').trim();
+
 // Nom du fichier envoyé au départ (enregistré à côté du MP3), sinon reconstruit depuis l'identifiant.
 async function nomOrigine(id) {
   if (!nomsOrigine.has(id)) {
     let nom = null;
     try {
       const blob = await gh(repo(`/contents/entrees/${encodeURIComponent(id)}.nom.txt?ref=${BRANCH}`), { headers: { Accept: 'application/vnd.github.raw' } });
-      nom = (await blob.text()).trim().replace(/\.[a-z0-9]{2,4}$/i, '');
+      nom = sansExtension((await blob.text()).trim());
     } catch {}
     if (!nom) {
       const m = id.match(/^\d{4}-\d{2}-\d{2}_\d{4}_(.*)$/);
@@ -1624,7 +1640,7 @@ async function chargerCompresses() {
   const ms = (d) => (d ? d.getTime() : 0);
   for (const e of items) {
     Object.assign(e, analyser(e.id));
-    const d = trouverDate(e.nom.replace(/\.[a-z0-9]{2,4}$/i, '').replace(/[-_.]+/g, ' ').replace(/\s+/g, ' '));
+    const d = trouverDate(sansExtension(e.nom).replace(/[-_.]+/g, ' ').replace(/\s+/g, ' '));
     if (d) e.date = d.date;
   }
   items.sort((a, b) => (!!b.date - !!a.date) || ms(b.date) - ms(a.date) || ms(b.envoi) - ms(a.envoi));
@@ -1633,7 +1649,7 @@ async function chargerCompresses() {
   let attente = false;
   $('#compresses').innerHTML = `<div class="liste-preches">${items.map((e) => {
     const expire = e.envoi && new Date(e.envoi.getFullYear(), e.envoi.getMonth(), e.envoi.getDate() + CONSERVATION_JOURS + 1);
-    const base = esc(e.nom.replace(/\.[a-z0-9]{2,4}$/i, ''));
+    const base = esc(sansExtension(e.nom));
     let etat, corps, ouvert = ouverts.has(e.id);
     const runFini = e.mp3 && runs.find((r) => idCompression(r) === e.id && r.conclusion === 'success');
     const fin = runFini && new Date(runFini.updated_at);
@@ -1661,7 +1677,7 @@ async function chargerCompresses() {
     return `<details class="preche" data-id="${esc(e.id)}"${ouvert ? ' open' : ''}>
       <summary>
         <span class="preche-date">${e.date ? esc(dateCourte(e.date)) : t('sans_date')}</span>
-        <span class="preche-titre">${esc(e.nom)}${fin || e.taille ? `<small class="fini">${fin ? esc(finLisible('fini_comp', fin)) : ''}${fin && e.taille ? ' · ' : ''}${e.taille ? `<span class="c-taille">${e.taille}</span>` : ''}</small>` : ''}</span>
+        <span class="preche-titre">${base}${fin || e.taille ? `<small class="fini">${fin ? esc(finLisible('fini_comp', fin)) : ''}${fin && e.taille ? ' · ' : ''}${e.taille ? `<span class="c-taille">${e.taille}</span>` : ''}</small>` : ''}</span>
         ${etat}
         <svg class="chevron" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
       </summary>
@@ -1738,6 +1754,23 @@ const majTailleC = () => { $('#taille-c').textContent = t('c_taille_h', { mo: MO
 $('#qualite-c').onchange = majTailleC;
 majTailleC();
 window.addEventListener('beforeunload', (e) => { if (envoiC) { e.preventDefault(); e.returnValue = ''; } });
+
+// ---------- Panneaux repliables (prêches traduites, fichiers compressés) ----------
+// L'état ouvert / fermé est retenu dans ce navigateur.
+document.querySelectorAll('[data-repli]').forEach((tete) => {
+  const corps = document.getElementById(tete.dataset.repli);
+  const cle = 'preches-replie-' + tete.dataset.repli;
+  const regler = (ouvert) => {
+    tete.setAttribute('aria-expanded', String(ouvert));
+    corps.hidden = !ouvert;
+    try { localStorage.setItem(cle, ouvert ? '0' : '1'); } catch {}
+  };
+  let replie = false;
+  try { replie = localStorage.getItem(cle) === '1'; } catch {}
+  regler(!replie);
+  tete.onclick = () => regler(corps.hidden);
+  tete.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); regler(corps.hidden); } };
+});
 
 // ---------- Mot de passe ----------
 // Empreinte SHA-256 de « bethel: » + mot de passe. Vide = pas de mot de passe.
